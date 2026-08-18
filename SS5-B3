@@ -1,0 +1,138 @@
+Phân tích các lỗi logic và điểm yếu:
+
+Thiếu kiểm tra Null (NullPointerException):
+
+Phương thức nhận trực tiếp các biến String thô (checkIn, checkOut, roomType). Khi người dùng cung cấp thiếu thông tin, LLM sẽ truyền null vào các tham số này.
+
+Khi gọi LocalDate.parse(checkIn) hoặc roomType.equalsIgnoreCase(...) mà biến mang giá trị null, hệ thống sẽ ném ra NullPointerException ngay lập tức làm crash request.
+
+Lỗi Parse ngày tháng không an toàn (DateTimeParseException):
+
+LLM có thể bị hallucination hoặc truyền ngày sai chuẩn (ví dụ "15/07/2026", "2026-7-1" thay vì chuẩn ISO yyyy-MM-dd). Việc gọi trực tiếp LocalDate.parse() mà không qua kiểm tra định dạng (Regex) hoặc khối try-catch sẽ gây nổ ngoại lệ DateTimeParseException.
+
+Ném Exception làm sập kết nối Spring AI Engine:
+
+Khi phát hiện start.isAfter(end), mã nguồn ném trực tiếp IllegalArgumentException.
+
+Trong cơ chế Function Calling của Spring AI, việc Tool ném ra Exception chưa được xử lý sẽ làm đứt gãy luồng xử lý của Agent, trả về lỗi HTTP 500 cho client thay vì cho phép AI nhận biết lỗi nghiệp vụ để hỏi lại người dùng nhằm sửa thông tin.
+
+Không sử dụng DTO/Record có cấu trúc:
+
+Nhận và trả về String thô khiến Spring AI không thể tạo ra JSON Schema chi tiết gửi cho LLM, làm giảm khả năng trích xuất chính xác tham số của mô hình.
+
+Giải trình giải pháp validate dữ liệu phòng thủ:
+
+Đóng gói Input và Output bằng Java Record:
+
+Sử dụng RoomCheckRequest làm tham số đầu vào giúp Spring AI tự động trích xuất JSON Schema tường minh cho LLM.
+
+Sử dụng RoomCheckResponse với các trường isSuccess, isAvailable, pricePerNight, message giúp chuẩn hóa dữ liệu trả về cho Agent.
+
+Áp dụng quy tắc kiểm chứng phòng thủ từng bước (Step-by-step Validation):
+
+Bước 1: Kiểm tra null và chuỗi rỗng (isBlank()) cho tất cả các trường đầu vào.
+
+Bước 2: Kiểm tra định dạng ngày bằng Regex ^\\d{4}-\\d{2}-\\d{2}$ trước khi parse.
+
+Bước 3: Đưa thao tác LocalDate.parse() vào khối xử lý an toàn để tránh mọi lỗi định dạng ngày không hợp lệ (ví dụ: ngày 31 của tháng chỉ có 30 ngày).
+
+Bước 4: Kiểm tra logic nghiệp vụ thời gian: checkIn không được bằng hoặc sau checkOut.
+
+Cơ chế phản hồi lỗi phi ngoại lệ (Non-throwing Error Handling):
+
+Khi bất kỳ bước kiểm tra nào thất bại, trả về ngay RoomCheckResponse với isSuccess = false kèm thông điệp hướng dẫn rõ ràng (ví dụ: "Định dạng ngày nhận phòng không hợp lệ, yêu cầu yyyy-MM-dd").
+
+Nhờ đó, Spring AI sẽ nhận kết quả này dưới dạng kết quả Tool bình thường và đưa vào ngữ cảnh cho LLM, giúp LLM tự động trả lời người dùng một cách thân thiện: "Bạn vui lòng cung cấp lại ngày nhận phòng đúng định dạng yyyy-MM-dd nhé!".
+
+Mã nguồn Java sau khi refactor thành công:
+
+package com.rhotels.booking.service;
+
+import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.regex.Pattern;
+
+@Service
+public class BookingService {
+
+private static final Pattern DATE_PATTERN = Pattern.compile("^\\d{4}-\\d{2}-\\d{2}$");
+
+// 1. Record đóng gói tham số đầu vào
+public record RoomCheckRequest(
+        String checkIn,
+        String checkOut,
+        String roomType
+) {}
+
+// 2. Record đóng gói kết quả đầu ra
+public record RoomCheckResponse(
+        boolean isSuccess,
+        boolean isAvailable,
+        Double pricePerNight,
+        String message
+) {
+    public static RoomCheckResponse error(String message) {
+        return new RoomCheckResponse(false, false, 0.0, message);
+    }
+
+    public static RoomCheckResponse success(boolean isAvailable, Double price, String message) {
+        return new RoomCheckResponse(true, isAvailable, price, message);
+    }
+}
+
+@Tool(description = "Kiểm tra tình trạng phòng trống của khách sạn dựa trên ngày nhận phòng (checkIn: yyyy-MM-dd), ngày trả phòng (checkOut: yyyy-MM-dd) và loại phòng (roomType: Deluxe, Standard).")
+public RoomCheckResponse getRoomAvailability(RoomCheckRequest request) {
+    // Kiểm tra request null
+    if (request == null) {
+        return RoomCheckResponse.error("Dữ liệu yêu cầu kiểm tra phòng không được để trống.");
+    }
+
+    // Validate trường null hoặc rỗng
+    if (request.checkIn() == null || request.checkIn().isBlank()) {
+        return RoomCheckResponse.error("Thiếu thông tin ngày nhận phòng (checkIn). Vui lòng cung cấp theo định dạng yyyy-MM-dd.");
+    }
+    if (request.checkOut() == null || request.checkOut().isBlank()) {
+        return RoomCheckResponse.error("Thiếu thông tin ngày trả phòng (checkOut). Vui lòng cung cấp theo định dạng yyyy-MM-dd.");
+    }
+    if (request.roomType() == null || request.roomType().isBlank()) {
+        return RoomCheckResponse.error("Thiếu thông tin loại phòng (roomType). Ví dụ: Deluxe, Standard.");
+    }
+
+    // Validate định dạng Regex
+    if (!DATE_PATTERN.matcher(request.checkIn().trim()).matches()) {
+        return RoomCheckResponse.error("Định dạng ngày nhận phòng '" + request.checkIn() + "' không hợp lệ. Định dạng yêu cầu: yyyy-MM-dd.");
+    }
+    if (!DATE_PATTERN.matcher(request.checkOut().trim()).matches()) {
+        return RoomCheckResponse.error("Định dạng ngày trả phòng '" + request.checkOut() + "' không hợp lệ. Định dạng yêu cầu: yyyy-MM-dd.");
+    }
+
+    // Parse ngày tháng an toàn
+    LocalDate start;
+    LocalDate end;
+    try {
+        start = LocalDate.parse(request.checkIn().trim());
+        end = LocalDate.parse(request.checkOut().trim());
+    } catch (DateTimeParseException e) {
+        return RoomCheckResponse.error("Giá trị ngày tháng không hợp lệ trên lịch thực tế.");
+    }
+
+    // Validate logic nghiệp vụ ngày tháng
+    if (!start.isBefore(end)) {
+        return RoomCheckResponse.error("Ngày nhận phòng (" + request.checkIn() + ") phải trước ngày trả phòng (" + request.checkOut() + ").");
+    }
+
+    // Thực thi kiểm tra phòng & tính giá giả lập
+    boolean isAvailable = "Deluxe".equalsIgnoreCase(request.roomType().trim()) 
+                       || "Standard".equalsIgnoreCase(request.roomType().trim());
+
+    if (isAvailable) {
+        double price = "Deluxe".equalsIgnoreCase(request.roomType().trim()) ? 1200000.0 : 800000.0;
+        return RoomCheckResponse.success(true, price, "Hệ thống còn phòng trống cho hạng " + request.roomType() + " từ " + request.checkIn() + " đến " + request.checkOut() + ".");
+    } else {
+        return RoomCheckResponse.success(false, 0.0, "Hiện tại đã hết phòng trống cho hạng " + request.roomType() + " trong khoảng thời gian đã chọn.");
+    }
+}
+}
